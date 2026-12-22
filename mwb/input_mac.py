@@ -441,6 +441,8 @@ class MacInputBackend(BaseInputBackend):
             ev_type, btn = kCGEventMouseMoved, kCGMouseButtonLeft
 
         if self._use_pyobjc:
+            Quartz.CGWarpMouseCursorPosition((nx, ny))
+            Quartz.CGAssociateMouseAndMouseCursorPosition(True)
             ev = Quartz.CGEventCreateMouseEvent(None, ev_type, (nx, ny), btn)
             Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventDeltaX, int(dx))
             Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventDeltaY, int(dy))
@@ -448,6 +450,7 @@ class MacInputBackend(BaseInputBackend):
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
         else:
             assert self._bridge is not None
+            self._bridge.warp_cursor(int(nx), int(ny))
             self._bridge.post_mouse(ev_type, float(nx), float(ny), btn, dx, dy)
         return int(nx), int(ny)
 
@@ -714,7 +717,7 @@ class MacInputBackend(BaseInputBackend):
             is_down = ev_type == kCGEventKeyDown
             if (
                 is_down
-                and keycode == 0x73
+                and keycode in (0x73, 0x35)
                 and (flags & kCGEventFlagMaskControl)
                 and (flags & kCGEventFlagMaskAlternate)
             ):

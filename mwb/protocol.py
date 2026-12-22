@@ -13,9 +13,9 @@ import time
 from dataclasses import dataclass
 from typing import Callable, Optional, Tuple
 
-DISCOVERY_PORT = 15100
-DEFAULT_TCP_PORT = 15101
-DEFAULT_UDP_PORT = 15102
+DISCOVERY_PORT = 25100
+DEFAULT_TCP_PORT = 25101
+DEFAULT_UDP_PORT = 25102
 
 # Binary UDP mouse packet:
 # magic(2B='MW') + msg_type(1B) + seq(4B uint32) + dx(2B int16) + dy(2B int16) + wheel_x(2B int16) + wheel_y(2B int16) + flags(1B)
@@ -23,6 +23,7 @@ DEFAULT_UDP_PORT = 15102
 UDP_MAGIC = b"MW"
 UDP_MSG_MOVE = 1
 UDP_MSG_WHEEL = 2
+UDP_MSG_KEEPALIVE = 3
 UDP_HEADER_FMT = "!2sBIhhhhB"
 UDP_PLAINTEXT_SIZE = struct.calcsize(UDP_HEADER_FMT)
 UDP_NONCE_SIZE = 8

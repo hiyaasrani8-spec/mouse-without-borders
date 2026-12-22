@@ -167,7 +167,7 @@ class MWBWindow:
         ).pack(anchor="w")
         tk.Label(
             title_col,
-            text=f"Your IP: {get_local_ip()}   •   Emergency return hotkey: Ctrl + Alt + Home",
+            text=f"Your IP: {get_local_ip()}   •   Emergency return: Ctrl + Alt + Esc (or Home)",
             bg=BG_ROOT,
             fg=TEXT_MUTED,
             font=(self.font_family, 9),

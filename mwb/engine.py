@@ -17,6 +17,7 @@ from .input_base import BaseInputBackend, InputCallbacks
 from .protocol import (
     DEFAULT_TCP_PORT,
     DEFAULT_UDP_PORT,
+    UDP_MSG_KEEPALIVE,
     UDP_MSG_MOVE,
     UDP_MSG_WHEEL,
     DiscoveredPeer,
@@ -58,6 +59,8 @@ class PeerSession:
     connected: bool = True
     latency_ms: Optional[float] = None
     last_ping_sent: float = 0.0
+    udp_addr: Optional[Tuple[str, int]] = None
+    udp_verified: bool = False
     send_queue: "queue.SimpleQueue[Tuple[dict, bytes]]" = field(default_factory=queue.SimpleQueue)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -187,6 +190,11 @@ class MWBEngine:
             self._discovery.update_security_key(new_key)
         self.disconnect_all()
         self.log("Security key updated. Reconnecting peers...")
+        for info in list(self.config.manual_peers.values()):
+            ip = str(info.get("ip", ""))
+            port = int(info.get("tcp_port", DEFAULT_TCP_PORT))
+            if ip:
+                self.connect_to_ip(ip, port)
         self.on_state_change()
 
     def move_machine_in_order(self, machine_name: str, direction: int) -> None:
@@ -454,6 +462,7 @@ class MWBEngine:
                 self.config.save()
 
             self.log(f"Connected: {peer_name} ({peer.platform} @ {remote_ip})")
+            self._send_udp_keepalive(peer)
             self.on_state_change()
 
             writer = threading.Thread(
@@ -577,16 +586,22 @@ class MWBEngine:
             self._frac_dy = fy - send_dy
 
             if send_dx != 0 or send_dy != 0:
-                self._udp_seq = (self._udp_seq + 1) & 0xFFFFFFFF
-                pkt = encode_udp_move(
-                    self._enc_key,
-                    self._mac_key,
-                    self._udp_seq,
-                    send_dx,
-                    send_dy,
-                    msg_type=UDP_MSG_MOVE,
-                )
-                self._udp_send_queue.put((peer.ip, peer.udp_port, pkt))
+                if peer.udp_verified:
+                    self._udp_seq = (self._udp_seq + 1) & 0xFFFFFFFF
+                    pkt = encode_udp_move(
+                        self._enc_key,
+                        self._mac_key,
+                        self._udp_seq,
+                        send_dx,
+                        send_dy,
+                        msg_type=UDP_MSG_MOVE,
+                    )
+                    target_addr = peer.udp_addr or (peer.ip, peer.udp_port)
+                    self._udp_send_queue.put((target_addr[0], target_addr[1], pkt))
+                else:
+                    peer.send_queue.put(
+                        ({"type": "mouse_move", "dx": send_dx, "dy": send_dy}, b"")
+                    )
             return True
 
         # Local mode: check if we hit an edge to cross into a neighbor machine
@@ -636,18 +651,24 @@ class MWBEngine:
         with self._peers_lock:
             peer = self._peers.get(remote_name)
         if peer and peer.connected:
-            self._udp_seq = (self._udp_seq + 1) & 0xFFFFFFFF
-            pkt = encode_udp_move(
-                self._enc_key,
-                self._mac_key,
-                self._udp_seq,
-                0,
-                0,
-                wheel_x=wheel_x,
-                wheel_y=wheel_y,
-                msg_type=UDP_MSG_WHEEL,
-            )
-            self._udp_send_queue.put((peer.ip, peer.udp_port, pkt))
+            if peer.udp_verified:
+                self._udp_seq = (self._udp_seq + 1) & 0xFFFFFFFF
+                pkt = encode_udp_move(
+                    self._enc_key,
+                    self._mac_key,
+                    self._udp_seq,
+                    0,
+                    0,
+                    wheel_x=wheel_x,
+                    wheel_y=wheel_y,
+                    msg_type=UDP_MSG_WHEEL,
+                )
+                target_addr = peer.udp_addr or (peer.ip, peer.udp_port)
+                self._udp_send_queue.put((target_addr[0], target_addr[1], pkt))
+            else:
+                peer.send_queue.put(
+                    ({"type": "mouse_wheel", "wx": wheel_x, "wy": wheel_y}, b"")
+                )
         return True
 
     def _on_local_key_event(self, canonical_key: str, is_down: bool, native_code: int) -> bool:
@@ -729,6 +750,16 @@ class MWBEngine:
             if decoded is None:
                 continue
             msg_type, _seq, dx, dy, wheel_x, wheel_y, _flags = decoded
+
+            # Record verified UDP NAT/endpoint address for matching peer
+            with self._peers_lock:
+                for p in self._peers.values():
+                    if p.connected and (p.ip == addr[0] or len(self._peers) == 1):
+                        p.udp_addr = addr
+                        p.udp_verified = True
+
+            if msg_type == UDP_MSG_KEEPALIVE:
+                continue
 
             with self._state_lock:
                 controller = self._controlled_by
@@ -826,6 +857,21 @@ class MWBEngine:
                 self._release_remote_control_locked()
             self.backend.set_cursor_pos(tx, ty)
             self.on_state_change()
+
+        elif mtype == "mouse_move":
+            with self._state_lock:
+                controller = self._controlled_by
+            if controller:
+                dx = int(msg.get("dx", 0))
+                dy = int(msg.get("dy", 0))
+                cx, cy = self.backend.move_cursor_delta(dx, dy)
+                self._check_return_edge(controller, cx, cy, dx)
+
+        elif mtype == "mouse_wheel":
+            with self._state_lock:
+                controller = self._controlled_by
+            if controller:
+                self.backend.inject_mouse_wheel(int(msg.get("wx", 0)), int(msg.get("wy", 0)))
 
         elif mtype == "mouse_btn":
             self.backend.inject_mouse_button(str(msg.get("button", "left")), bool(msg.get("down")))
@@ -929,6 +975,19 @@ class MWBEngine:
                     pass
             self._stop_event.wait(0.35)
 
+    def _send_udp_keepalive(self, peer: PeerSession) -> None:
+        self._udp_seq = (self._udp_seq + 1) & 0xFFFFFFFF
+        pkt = encode_udp_move(
+            self._enc_key,
+            self._mac_key,
+            self._udp_seq,
+            0,
+            0,
+            msg_type=UDP_MSG_KEEPALIVE,
+        )
+        target = peer.udp_addr or (peer.ip, peer.udp_port)
+        self._udp_send_queue.put((target[0], target[1], pkt))
+
     def _keepalive_loop(self) -> None:
         while not self._stop_event.is_set():
             now = time.monotonic()
@@ -936,4 +995,5 @@ class MWBEngine:
                 for peer in list(self._peers.values()):
                     if peer.connected:
                         peer.send_queue.put(({"type": "ping", "ts": now}, b""))
+                        self._send_udp_keepalive(peer)
             self._stop_event.wait(3.0)

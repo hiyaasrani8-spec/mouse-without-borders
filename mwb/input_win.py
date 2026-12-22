@@ -572,8 +572,8 @@ class WindowsInputBackend(BaseInputBackend):
             self._ctrl_down = is_down
         elif vk in (0x12, 0xA4, 0xA5):
             self._alt_down = is_down
-        elif vk == 0x24 and is_down and self._ctrl_down and self._alt_down:
-            # Emergency hotkey: Ctrl + Alt + Home
+        elif vk in (0x24, 0x1B) and is_down and self._ctrl_down and self._alt_down:
+            # Emergency hotkey: Ctrl + Alt + Home or Ctrl + Alt + Esc
             self._remote_capture = False
             cb.on_emergency_release()
             return True
