@@ -4,21 +4,22 @@ on:
   push:
     branches: ["main", "master"]
   workflow_dispatch:
+    inputs:
+      include_apple_silicon:
+        description: "Also build Apple Silicon DMG"
+        required: false
+        default: "false"
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: write
 
 jobs:
-  build-macos-dmg:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15-intel
-            arch: Intel
-          - os: macos-latest
-            arch: AppleSilicon
-    runs-on: ${{ matrix.os }}
+  build-macos-intel-dmg:
+    runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -59,13 +60,13 @@ jobs:
             -srcfolder dmg_root \
             -ov \
             -format UDZO \
-            "MouseWithoutBorders-macOS-${{ matrix.arch }}.dmg"
+            "MouseWithoutBorders-macOS-Intel.dmg"
 
       - name: Upload macOS DMG artifact
         uses: actions/upload-artifact@v4
         with:
-          name: MouseWithoutBorders-macOS-${{ matrix.arch }}.dmg
-          path: MouseWithoutBorders-macOS-${{ matrix.arch }}.dmg
+          name: MouseWithoutBorders-macOS-Intel.dmg
+          path: MouseWithoutBorders-macOS-Intel.dmg
 
   build-windows-exe:
     runs-on: windows-latest
