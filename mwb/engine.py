@@ -230,6 +230,7 @@ class MWBEngine:
         ok, perm_msg = self.backend.check_permissions()
         if not ok:
             self.log(f"WARNING: {perm_msg}")
+            self.backend.prompt_permissions()
 
         self._stop_event.clear()
         self._enc_key, self._mac_key = derive_keys(self.config.security_key)

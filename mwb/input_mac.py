@@ -6,6 +6,7 @@ import ctypes
 import ctypes.util
 import subprocess
 import threading
+import time
 from typing import Dict, Optional, Tuple
 
 from .input_base import BaseInputBackend, InputCallbacks, ScreenBounds
@@ -13,7 +14,11 @@ from .input_base import BaseInputBackend, InputCallbacks, ScreenBounds
 try:
     import Quartz
     from AppKit import NSPasteboard, NSPasteboardTypeString
-    from ApplicationServices import AXIsProcessTrusted
+    from ApplicationServices import (
+        AXIsProcessTrusted,
+        AXIsProcessTrustedWithOptions,
+        kAXTrustedCheckOptionPrompt,
+    )
 
     HAS_PYOBJC = True
 except ImportError:
@@ -21,6 +26,8 @@ except ImportError:
     NSPasteboard = None
     NSPasteboardTypeString = None
     AXIsProcessTrusted = None
+    AXIsProcessTrustedWithOptions = None
+    kAXTrustedCheckOptionPrompt = None
     HAS_PYOBJC = False
 
 # macOS virtual keycodes (Carbon / HIToolbox Events.h)
@@ -112,10 +119,12 @@ MAC_KEYCODE_TO_CANONICAL: Dict[int, str] = {
 CANONICAL_TO_MAC_KEYCODE: Dict[str, int] = {v: k for k, v in MAC_KEYCODE_TO_CANONICAL.items()}
 INJECTED_MARKER = 0x4D5742  # 'MWB'
 
-# CoreGraphics constants (shared by PyObjC & ctypes paths)
+# CoreGraphics constants
 kCGHIDEventTap = 0
+kCGSessionEventTap = 1
 kCGHeadInsertEventTap = 0
 kCGEventTapOptionDefault = 0
+kCGEventSourceStateHIDSystemState = 1
 
 kCGEventLeftMouseDown = 1
 kCGEventLeftMouseUp = 2
@@ -138,6 +147,7 @@ kCGMouseButtonLeft = 0
 kCGMouseButtonRight = 1
 kCGMouseButtonCenter = 2
 
+kCGMouseEventClickState = 1
 kCGMouseEventDeltaX = 4
 kCGMouseEventDeltaY = 5
 kCGScrollWheelEventDeltaAxis1 = 11
@@ -176,6 +186,13 @@ class _CtypesMacBridge:
         self.cf = ctypes.CDLL(cf_path)
         self.app_svc = ctypes.CDLL(as_path)
         self._configure()
+        self.event_source = self.cg.CGEventSourceCreate(kCGEventSourceStateHIDSystemState)
+        if self.event_source:
+            self.cg.CGEventSourceSetLocalEventsSuppressionInterval(self.event_source, 0.0)
+        try:
+            self.cg.CGSetLocalEventsSuppressionInterval(0.0)
+        except Exception:
+            pass
 
     def _configure(self) -> None:
         cg, cf, ap = self.cg, self.cf, self.app_svc
@@ -189,6 +206,16 @@ class _CtypesMacBridge:
         cg.CGDisplayPixelsWide.restype = ctypes.c_size_t
         cg.CGDisplayPixelsHigh.argtypes = [ctypes.c_uint32]
         cg.CGDisplayPixelsHigh.restype = ctypes.c_size_t
+
+        cg.CGEventSourceCreate.argtypes = [ctypes.c_int32]
+        cg.CGEventSourceCreate.restype = ctypes.c_void_p
+        cg.CGEventSourceSetLocalEventsSuppressionInterval.argtypes = [
+            ctypes.c_void_p,
+            ctypes.c_double,
+        ]
+        cg.CGEventSourceSetLocalEventsSuppressionInterval.restype = None
+        cg.CGSetLocalEventsSuppressionInterval.argtypes = [ctypes.c_double]
+        cg.CGSetLocalEventsSuppressionInterval.restype = ctypes.c_int32
 
         cg.CGEventCreate.argtypes = [ctypes.c_void_p]
         cg.CGEventCreate.restype = ctypes.c_void_p
@@ -299,12 +326,21 @@ class _CtypesMacBridge:
         self.cg.CGAssociateMouseAndMouseCursorPosition(True)
 
     def post_mouse(
-        self, ev_type: int, x: float, y: float, btn: int, dx: int = 0, dy: int = 0
+        self,
+        ev_type: int,
+        x: float,
+        y: float,
+        btn: int,
+        dx: int = 0,
+        dy: int = 0,
+        click_state: int = 0,
     ) -> None:
-        ev = self.cg.CGEventCreateMouseEvent(None, ev_type, _CGPoint(x, y), btn)
+        ev = self.cg.CGEventCreateMouseEvent(self.event_source, ev_type, _CGPoint(x, y), btn)
         if not ev:
             return
         try:
+            if click_state > 0:
+                self.cg.CGEventSetIntegerValueField(ev, kCGMouseEventClickState, int(click_state))
             if dx or dy:
                 self.cg.CGEventSetIntegerValueField(ev, kCGMouseEventDeltaX, int(dx))
                 self.cg.CGEventSetIntegerValueField(ev, kCGMouseEventDeltaY, int(dy))
@@ -314,8 +350,7 @@ class _CtypesMacBridge:
             self.cf.CFRelease(ev)
 
     def post_scroll(self, lines_x: int, lines_y: int) -> None:
-        # Non-variadic CGEventCreate + field setters work cleanly on both Apple Silicon & Intel
-        ev = self.cg.CGEventCreate(None)
+        ev = self.cg.CGEventCreate(self.event_source)
         if not ev:
             return
         try:
@@ -328,11 +363,15 @@ class _CtypesMacBridge:
         finally:
             self.cf.CFRelease(ev)
 
-    def post_key(self, keycode: int, is_down: bool, modifiers: int) -> None:
-        ev = self.cg.CGEventCreateKeyboardEvent(None, keycode, bool(is_down))
+    def post_key(
+        self, keycode: int, is_down: bool, modifiers: int, is_modifier: bool = False
+    ) -> None:
+        ev = self.cg.CGEventCreateKeyboardEvent(self.event_source, keycode, bool(is_down))
         if not ev:
             return
         try:
+            if is_modifier:
+                self.cg.CGEventSetType(ev, kCGEventFlagsChanged)
             self.cg.CGEventSetFlags(ev, modifiers)
             self.cg.CGEventSetIntegerValueField(ev, kCGEventSourceUserData, INJECTED_MARKER)
             self.cg.CGEventPost(kCGHIDEventTap, ev)
@@ -346,6 +385,15 @@ class MacInputBackend(BaseInputBackend):
     def __init__(self) -> None:
         self._use_pyobjc = HAS_PYOBJC
         self._bridge = None if HAS_PYOBJC else _CtypesMacBridge()
+        self._event_source = None
+        if self._use_pyobjc:
+            self._event_source = Quartz.CGEventSourceCreate(kCGEventSourceStateHIDSystemState)
+            if self._event_source is not None:
+                Quartz.CGEventSourceSetLocalEventsSuppressionInterval(self._event_source, 0.0)
+            try:
+                Quartz.CGSetLocalEventsSuppressionInterval(0.0)
+            except Exception:
+                pass
 
         self._callbacks: Optional[InputCallbacks] = None
         self._remote_capture = False
@@ -358,6 +406,12 @@ class MacInputBackend(BaseInputBackend):
         self._right_down = False
         self._middle_down = False
         self._active_modifiers = 0
+
+        # Track double/triple click state
+        self._last_click_time = 0.0
+        self._last_click_btn = ""
+        self._last_click_pos = (0, 0)
+        self._click_count = 1
 
         self._tap = None
         self._tap_cb_ref = None
@@ -376,9 +430,25 @@ class MacInputBackend(BaseInputBackend):
         if not trusted:
             return (
                 False,
-                "macOS Accessibility permission needed: System Settings > Privacy & Security > Accessibility (enable Terminal/Python).",
+                "Accessibility permission required: System Settings > Privacy & Security > Accessibility (remove & re-add MouseWithoutBorders).",
             )
         return True, "OK"
+
+    def prompt_permissions(self) -> None:
+        if self._use_pyobjc and AXIsProcessTrustedWithOptions is not None:
+            try:
+                AXIsProcessTrustedWithOptions({kAXTrustedCheckOptionPrompt: True})
+            except Exception:
+                pass
+        try:
+            subprocess.Popen(
+                [
+                    "open",
+                    "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility",
+                ]
+            )
+        except Exception:
+            pass
 
     def get_screen_bounds(self) -> ScreenBounds:
         if self._use_pyobjc:
@@ -443,7 +513,7 @@ class MacInputBackend(BaseInputBackend):
         if self._use_pyobjc:
             Quartz.CGWarpMouseCursorPosition((nx, ny))
             Quartz.CGAssociateMouseAndMouseCursorPosition(True)
-            ev = Quartz.CGEventCreateMouseEvent(None, ev_type, (nx, ny), btn)
+            ev = Quartz.CGEventCreateMouseEvent(self._event_source, ev_type, (nx, ny), btn)
             Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventDeltaX, int(dx))
             Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGMouseEventDeltaY, int(dy))
             Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGEventSourceUserData, INJECTED_MARKER)
@@ -469,13 +539,28 @@ class MacInputBackend(BaseInputBackend):
             ev_type = kCGEventOtherMouseDown if is_down else kCGEventOtherMouseUp
             btn = kCGMouseButtonCenter
 
+        if is_down:
+            now = time.monotonic()
+            dist = abs(x - self._last_click_pos[0]) + abs(y - self._last_click_pos[1])
+            if button == self._last_click_btn and (now - self._last_click_time) <= 0.45 and dist <= 8:
+                self._click_count = min(3, self._click_count + 1)
+            else:
+                self._click_count = 1
+            self._last_click_time = now
+            self._last_click_btn = button
+            self._last_click_pos = (x, y)
+
         if self._use_pyobjc:
-            ev = Quartz.CGEventCreateMouseEvent(None, ev_type, (x, y), btn)
+            ev = Quartz.CGEventCreateMouseEvent(self._event_source, ev_type, (x, y), btn)
+            Quartz.CGEventSetIntegerValueField(ev, kCGMouseEventClickState, self._click_count)
+            Quartz.CGEventSetFlags(ev, self._active_modifiers)
             Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGEventSourceUserData, INJECTED_MARKER)
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
         else:
             assert self._bridge is not None
-            self._bridge.post_mouse(ev_type, float(x), float(y), btn)
+            self._bridge.post_mouse(
+                ev_type, float(x), float(y), btn, click_state=self._click_count
+            )
 
     def inject_mouse_wheel(self, wheel_x: int, wheel_y: int) -> None:
         lines_y = int(round(wheel_y / 30.0)) if wheel_y else 0
@@ -487,7 +572,7 @@ class MacInputBackend(BaseInputBackend):
 
         if self._use_pyobjc:
             ev = Quartz.CGEventCreateScrollWheelEvent(
-                None, Quartz.kCGScrollEventUnitLine, 2, lines_y, lines_x
+                self._event_source, Quartz.kCGScrollEventUnitLine, 2, lines_y, lines_x
             )
             Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGEventSourceUserData, INJECTED_MARKER)
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
@@ -517,7 +602,8 @@ class MacInputBackend(BaseInputBackend):
             "Super_L": kCGEventFlagMaskCommand,
             "Super_R": kCGEventFlagMaskCommand,
         }
-        if key in mod_flags:
+        is_modifier = key in mod_flags
+        if is_modifier:
             if is_down:
                 self._active_modifiers |= mod_flags[key]
             else:
@@ -527,13 +613,15 @@ class MacInputBackend(BaseInputBackend):
         if keycode is None:
             return
         if self._use_pyobjc:
-            ev = Quartz.CGEventCreateKeyboardEvent(None, keycode, is_down)
+            ev = Quartz.CGEventCreateKeyboardEvent(self._event_source, keycode, is_down)
+            if is_modifier:
+                Quartz.CGEventSetType(ev, kCGEventFlagsChanged)
             Quartz.CGEventSetFlags(ev, self._active_modifiers)
             Quartz.CGEventSetIntegerValueField(ev, Quartz.kCGEventSourceUserData, INJECTED_MARKER)
             Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)
         else:
             assert self._bridge is not None
-            self._bridge.post_key(keycode, is_down, self._active_modifiers)
+            self._bridge.post_key(keycode, is_down, self._active_modifiers, is_modifier=is_modifier)
 
     def set_remote_capture(self, enabled: bool) -> None:
         if enabled == self._remote_capture:

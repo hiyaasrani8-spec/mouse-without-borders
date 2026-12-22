@@ -190,8 +190,35 @@ class MWBWindow:
         )
         self.btn_toggle_service.pack(side="left")
 
+        # ---- Permission Banner (shown only if OS accessibility permission is missing) ----
+        self.perm_banner = tk.Frame(
+            container,
+            bg="#4A3512",
+            highlightbackground=ACCENT_WARN,
+            highlightthickness=1,
+            padx=12,
+            pady=8,
+        )
+        self.var_perm_msg = tk.StringVar(value="")
+        tk.Label(
+            self.perm_banner,
+            textvariable=self.var_perm_msg,
+            bg="#4A3512",
+            fg="#FFE4A3",
+            font=(self.font_family, 9, "bold"),
+            anchor="w",
+        ).pack(side="left", fill="x", expand=True)
+        self._make_btn(
+            self.perm_banner,
+            "Open Accessibility Settings",
+            self._fix_permissions,
+            accent=True,
+        ).pack(side="right")
+        self._perm_visible = False
+
         # ---- Card 1: Security & Pairing ----
-        card_sec = self._make_card(container, "1. Security Key & Quick Connect")
+        self.card_sec = self._make_card(container, "1. Security Key & Quick Connect")
+        card_sec = self.card_sec
         row1 = tk.Frame(card_sec, bg=BG_CARD)
         row1.pack(fill="x", pady=(0, 8))
 
@@ -449,6 +476,21 @@ class MWBWindow:
         self.txt_log.see("end")
         self.txt_log.configure(state="disabled")
 
+    def _fix_permissions(self) -> None:
+        self.engine.backend.prompt_permissions()
+
+    def _poll_permissions(self) -> None:
+        ok, msg = self.engine.backend.check_permissions()
+        if not ok:
+            self.var_perm_msg.set(f"⚠ {msg}")
+            if not self._perm_visible:
+                self.perm_banner.pack(fill="x", pady=(0, 10), before=self.card_sec)
+                self._perm_visible = True
+        elif self._perm_visible:
+            self.perm_banner.pack_forget()
+            self._perm_visible = False
+        self.root.after(2000, self._poll_permissions)
+
     def _refresh_state(self) -> None:
         running = self.engine.is_running
         self.btn_toggle_service.configure(
@@ -588,4 +630,5 @@ class MWBWindow:
         if self.config.auto_start_service:
             self.engine.start()
         self._refresh_state()
+        self._poll_permissions()
         self.root.mainloop()

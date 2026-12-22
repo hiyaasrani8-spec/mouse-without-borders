@@ -89,3 +89,6 @@ class BaseInputBackend:
 
     def check_permissions(self) -> Tuple[bool, str]:
         return True, "OK"
+
+    def prompt_permissions(self) -> None:
+        return None
