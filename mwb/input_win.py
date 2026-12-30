@@ -6,7 +6,7 @@ import ctypes
 import threading
 import time
 from ctypes import wintypes
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from .input_base import BaseInputBackend, InputCallbacks, ScreenBounds
 
@@ -60,13 +60,31 @@ SM_CXVIRTUALSCREEN = 78
 SM_CYVIRTUALSCREEN = 79
 
 CF_UNICODETEXT = 13
+CF_HDROP = 15
 GMEM_MOVEABLE = 0x0002
+GMEM_ZEROINIT = 0x0040
 
 ULONG_PTR = ctypes.c_size_t
 
 
 class POINT(ctypes.Structure):
     _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
+
+
+class DROPFILES(ctypes.Structure):
+    _fields_ = [
+        ("pFiles", wintypes.DWORD),
+        ("pt", POINT),
+        ("fNC", wintypes.BOOL),
+        ("fWide", wintypes.BOOL),
+    ]
+
+
+def build_dropfiles_payload(paths: List[str]) -> bytes:
+    """Build Win32 CF_HDROP (DROPFILES + UTF-16LE double-null-terminated paths) bytes."""
+    header = DROPFILES(pFiles=ctypes.sizeof(DROPFILES), pt=POINT(0, 0), fNC=0, fWide=1)
+    body = ("\0".join(paths) + "\0\0").encode("utf-16-le")
+    return bytes(header) + body
 
 
 class MSLLHOOKSTRUCT(ctypes.Structure):
@@ -243,6 +261,7 @@ class WindowsInputBackend(BaseInputBackend):
         _enable_dpi_awareness()
         self.user32 = ctypes.windll.user32
         self.kernel32 = ctypes.windll.kernel32
+        self.shell32 = ctypes.windll.shell32
         self._configure_ctypes()
 
         self._callbacks: Optional[InputCallbacks] = None
@@ -277,6 +296,16 @@ class WindowsInputBackend(BaseInputBackend):
         k.GlobalLock.restype = ctypes.c_void_p
         k.GlobalUnlock.argtypes = [wintypes.HGLOBAL]
         k.GlobalUnlock.restype = wintypes.BOOL
+        k.GlobalFree.argtypes = [wintypes.HGLOBAL]
+        k.GlobalFree.restype = wintypes.HGLOBAL
+
+        self.shell32.DragQueryFileW.argtypes = [
+            wintypes.HANDLE,
+            wintypes.UINT,
+            wintypes.LPWSTR,
+            wintypes.UINT,
+        ]
+        self.shell32.DragQueryFileW.restype = wintypes.UINT
 
         u.SetWindowsHookExW.argtypes = [
             ctypes.c_int,
@@ -624,7 +653,61 @@ class WindowsInputBackend(BaseInputBackend):
                         return False
                     ctypes.memmove(ptr, data, len(data))
                     self.kernel32.GlobalUnlock(hmem)
-                    self.user32.SetClipboardData(CF_UNICODETEXT, hmem)
+                    if not self.user32.SetClipboardData(CF_UNICODETEXT, hmem):
+                        self.kernel32.GlobalFree(hmem)
+                        return False
+                    return True
+                finally:
+                    self.user32.CloseClipboard()
+            time.sleep(0.01)
+        return False
+
+    def get_clipboard_files(self) -> List[str]:
+        if not self.user32.IsClipboardFormatAvailable(CF_HDROP):
+            return []
+        for _ in range(3):
+            if self.user32.OpenClipboard(None):
+                try:
+                    hdrop = self.user32.GetClipboardData(CF_HDROP)
+                    if not hdrop:
+                        return []
+                    count = self.shell32.DragQueryFileW(hdrop, 0xFFFFFFFF, None, 0)
+                    paths: List[str] = []
+                    for i in range(count):
+                        length = self.shell32.DragQueryFileW(hdrop, i, None, 0)
+                        if length <= 0:
+                            continue
+                        buf = ctypes.create_unicode_buffer(length + 1)
+                        self.shell32.DragQueryFileW(hdrop, i, buf, length + 1)
+                        if buf.value:
+                            paths.append(buf.value)
+                    return paths
+                finally:
+                    self.user32.CloseClipboard()
+            time.sleep(0.01)
+        return []
+
+    def set_clipboard_files(self, paths: List[str]) -> bool:
+        clean = [p for p in paths if p]
+        if not clean:
+            return False
+        payload = build_dropfiles_payload(clean)
+        for _ in range(3):
+            if self.user32.OpenClipboard(None):
+                try:
+                    self.user32.EmptyClipboard()
+                    hmem = self.kernel32.GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, len(payload))
+                    if not hmem:
+                        return False
+                    ptr = self.kernel32.GlobalLock(hmem)
+                    if not ptr:
+                        self.kernel32.GlobalFree(hmem)
+                        return False
+                    ctypes.memmove(ptr, payload, len(payload))
+                    self.kernel32.GlobalUnlock(hmem)
+                    if not self.user32.SetClipboardData(CF_HDROP, hmem):
+                        self.kernel32.GlobalFree(hmem)
+                        return False
                     return True
                 finally:
                     self.user32.CloseClipboard()

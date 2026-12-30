@@ -7,7 +7,7 @@ import ctypes.util
 import subprocess
 import threading
 import time
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from .input_base import BaseInputBackend, InputCallbacks, ScreenBounds
 
@@ -20,11 +20,22 @@ try:
         kAXTrustedCheckOptionPrompt,
     )
 
+    try:
+        from AppKit import NSPasteboardURLReadingFileURLsOnlyKey
+    except ImportError:
+        NSPasteboardURLReadingFileURLsOnlyKey = None
+    try:
+        from Foundation import NSURL
+    except ImportError:
+        NSURL = None
+
     HAS_PYOBJC = True
 except ImportError:
     Quartz = None
     NSPasteboard = None
     NSPasteboardTypeString = None
+    NSPasteboardURLReadingFileURLsOnlyKey = None
+    NSURL = None
     AXIsProcessTrusted = None
     AXIsProcessTrustedWithOptions = None
     kAXTrustedCheckOptionPrompt = None
@@ -419,6 +430,8 @@ class MacInputBackend(BaseInputBackend):
         self._thread: Optional[threading.Thread] = None
         self._started = threading.Event()
         self._clip_cache = ""
+        self._clip_files_cache: Tuple[str, ...] = ()
+        self._clip_last_osascript = 0.0
         self._clip_seq = 0
 
     def check_permissions(self) -> Tuple[bool, str]:
@@ -860,8 +873,18 @@ class MacInputBackend(BaseInputBackend):
         if self._use_pyobjc:
             return int(NSPasteboard.generalPasteboard().changeCount())
         val = self.get_clipboard_text() or ""
+        changed = False
         if val != self._clip_cache:
             self._clip_cache = val
+            changed = True
+        now = time.monotonic()
+        if now - self._clip_last_osascript >= 1.2:
+            self._clip_last_osascript = now
+            files = tuple(self._get_clipboard_files_osascript())
+            if files != self._clip_files_cache:
+                self._clip_files_cache = files
+                changed = True
+        if changed:
             self._clip_seq += 1
         return self._clip_seq
 
@@ -887,6 +910,81 @@ class MacInputBackend(BaseInputBackend):
             res = subprocess.run(["pbcopy"], input=text, text=True, timeout=0.5, check=False)
             if res.returncode == 0:
                 self._clip_cache = text
+                self._clip_seq += 1
+                return True
+        except Exception:
+            pass
+        return False
+
+    def _get_clipboard_files_osascript(self) -> List[str]:
+        try:
+            script = 'try\nset p to POSIX path of (the clipboard as «class furl»)\nreturn p\non error\nreturn ""\nend try'
+            res = subprocess.run(
+                ["osascript", "-e", script],
+                capture_output=True,
+                text=True,
+                timeout=0.8,
+                check=False,
+            )
+            if res.returncode == 0:
+                p = res.stdout.strip()
+                if p.startswith("/"):
+                    return [p]
+        except Exception:
+            pass
+        return []
+
+    def get_clipboard_files(self) -> List[str]:
+        if self._use_pyobjc:
+            try:
+                pb = NSPasteboard.generalPasteboard()
+                paths: List[str] = []
+                if NSURL is not None and NSPasteboardURLReadingFileURLsOnlyKey is not None:
+                    opts = {NSPasteboardURLReadingFileURLsOnlyKey: True}
+                    objs = pb.readObjectsForClasses_options_([NSURL], opts)
+                    if objs:
+                        for url in objs:
+                            try:
+                                if url.isFileURL():
+                                    p = str(url.path())
+                                    if p:
+                                        paths.append(p)
+                            except Exception:
+                                continue
+                        if paths:
+                            return paths
+                plist = pb.propertyListForType_("NSFilenamesPboardType")
+                if plist:
+                    return [str(p) for p in plist if p]
+            except Exception:
+                return []
+            return []
+        return self._get_clipboard_files_osascript()
+
+    def set_clipboard_files(self, paths: List[str]) -> bool:
+        clean = [p for p in paths if p]
+        if not clean:
+            return False
+        if self._use_pyobjc and NSURL is not None:
+            try:
+                pb = NSPasteboard.generalPasteboard()
+                pb.clearContents()
+                urls = [NSURL.fileURLWithPath_(p) for p in clean]
+                if pb.writeObjects_(urls):
+                    return True
+            except Exception:
+                pass
+        # Fallback via AppleScript (handles single or multiple POSIX file URLs)
+        try:
+            escaped = [p.replace("\\", "\\\\").replace('"', '\\"') for p in clean]
+            if len(escaped) == 1:
+                script = f'set the clipboard to POSIX file "{escaped[0]}"'
+            else:
+                items = ", ".join(f'POSIX file "{p}"' for p in escaped)
+                script = f"set the clipboard to {{{items}}}"
+            res = subprocess.run(["osascript", "-e", script], timeout=2.0, check=False)
+            if res.returncode == 0:
+                self._clip_files_cache = tuple(clean)
                 self._clip_seq += 1
                 return True
         except Exception:

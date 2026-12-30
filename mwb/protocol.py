@@ -40,21 +40,15 @@ def derive_keys(security_key: str) -> Tuple[bytes, bytes]:
 
 
 def _keystream(enc_key: bytes, nonce: bytes, length: int) -> bytes:
-    """Fast SHA-256 CTR keystream using Python stdlib (no external deps)."""
-    out = bytearray()
-    counter = 0
-    while len(out) < length:
-        block = hashlib.sha256(enc_key + nonce + counter.to_bytes(4, "big")).digest()
-        out.extend(block)
-        counter += 1
-    return bytes(out[:length])
+    """Fast C-accelerated SHAKE-128 keystream using Python stdlib (no external deps)."""
+    return hashlib.shake_128(enc_key + nonce).digest(length)
 
 
 def _xor_bytes(a: bytes, b: bytes) -> bytes:
-    # Fast integer XOR for short/medium payloads
-    ia = int.from_bytes(a, "big")
-    ib = int.from_bytes(b, "big")
-    return (ia ^ ib).to_bytes(len(a), "big")
+    # Fast little-endian integer XOR for short and multi-MB payloads
+    ia = int.from_bytes(a, "little")
+    ib = int.from_bytes(b, "little")
+    return (ia ^ ib).to_bytes(len(a), "little")
 
 
 def seal_packet(enc_key: bytes, mac_key: bytes, plaintext: bytes) -> bytes:

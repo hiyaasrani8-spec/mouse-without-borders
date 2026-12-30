@@ -42,6 +42,7 @@ class AppConfig:
     wrap_edges: bool = False
     swap_ctrl_cmd: bool = True
     share_clipboard: bool = True
+    share_files: bool = True
     auto_start_service: bool = True
     download_dir: str = field(default_factory=lambda: str(default_download_dir()))
     _config_path: Optional[str] = field(default=None, repr=False, compare=False)
@@ -52,6 +53,23 @@ class AppConfig:
         if cfg_path.exists():
             try:
                 data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                # Migrate legacy PowerToys-conflicting ports (15101/15102 -> 25101/25102)
+                migrated = False
+                if data.get("tcp_port") == 15101:
+                    data["tcp_port"] = DEFAULT_TCP_PORT
+                    migrated = True
+                if data.get("udp_port") == 15102:
+                    data["udp_port"] = DEFAULT_UDP_PORT
+                    migrated = True
+                if isinstance(data.get("manual_peers"), dict):
+                    for info in data["manual_peers"].values():
+                        if isinstance(info, dict):
+                            if info.get("tcp_port") == 15101:
+                                info["tcp_port"] = DEFAULT_TCP_PORT
+                                migrated = True
+                            if info.get("udp_port") == 15102:
+                                info["udp_port"] = DEFAULT_UDP_PORT
+                                migrated = True
                 known = {
                     f.name
                     for f in cls.__dataclass_fields__.values()
@@ -62,6 +80,9 @@ class AppConfig:
                 cfg._config_path = str(cfg_path)
                 if cfg.machine_name not in cfg.machine_order:
                     cfg.machine_order.insert(0, cfg.machine_name)
+                    migrated = True
+                if migrated:
+                    cfg.save(cfg_path)
                 return cfg
             except Exception:
                 pass

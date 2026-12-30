@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 
 from mwb.config import AppConfig
-from mwb.engine import MWBEngine
+from mwb.engine import MWBEngine, _safe_rel_path
 from mwb.input_base import BaseInputBackend, InputCallbacks, ScreenBounds
 from mwb.protocol import (
     decode_udp_move,
@@ -36,6 +36,7 @@ class MockInputBackend(BaseInputBackend):
         self.injected_keys: List[Tuple[str, bool, bool]] = []
         self.clipboard_seq = 1
         self.clipboard_text = ""
+        self.clipboard_files: List[str] = []
 
     def start_capture(self, callbacks: InputCallbacks) -> None:
         self.callbacks = callbacks
@@ -77,6 +78,14 @@ class MockInputBackend(BaseInputBackend):
 
     def set_clipboard_text(self, text: str) -> bool:
         self.clipboard_text = text
+        self.clipboard_seq += 1
+        return True
+
+    def get_clipboard_files(self) -> List[str]:
+        return list(self.clipboard_files)
+
+    def set_clipboard_files(self, paths: List[str]) -> bool:
+        self.clipboard_files = list(paths)
         self.clipboard_seq += 1
         return True
 
@@ -237,6 +246,128 @@ class TestEngineIntegration(unittest.TestCase):
             finally:
                 win_engine.stop()
                 mac_engine.stop()
+
+    def test_large_streaming_file_and_folder_copy_paste(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            dl_mac = Path(tmp) / "mac_dl"
+            dl_win = Path(tmp) / "win_dl"
+            src_dir = Path(tmp) / "src"
+            dl_mac.mkdir()
+            dl_win.mkdir()
+            src_dir.mkdir()
+
+            # 10 MB file (> 4 MB sliding window to exercise file_ack flow control)
+            big_file = src_dir / "big_video.bin"
+            pattern = (bytes(range(256)) * 4096)  # 1 MB exact
+            with big_file.open("wb") as fh:
+                for i in range(10):
+                    fh.write(pattern)
+
+            # Nested folder with multiple files and empty subdirectory
+            proj_dir = src_dir / "MyProject"
+            (proj_dir / "assets").mkdir(parents=True)
+            (proj_dir / "empty_sub").mkdir(parents=True)
+            (proj_dir / "readme.txt").write_text("Project info", encoding="utf-8")
+            (proj_dir / "assets" / "layer.dat").write_bytes(b"LAYER-" + b"Z" * 200_000)
+
+            win_cfg = AppConfig(
+                machine_name="WIN-COPY",
+                security_key="COPY-TEST-8888",
+                tcp_port=_free_port(socket.SOCK_STREAM),
+                udp_port=_free_port(socket.SOCK_DGRAM),
+                machine_order=["WIN-COPY", "MAC-PASTE"],
+                download_dir=str(dl_win),
+                _config_path=str(Path(tmp) / "w.json"),
+            )
+            mac_cfg = AppConfig(
+                machine_name="MAC-PASTE",
+                security_key="COPY-TEST-8888",
+                tcp_port=_free_port(socket.SOCK_STREAM),
+                udp_port=_free_port(socket.SOCK_DGRAM),
+                machine_order=["WIN-COPY", "MAC-PASTE"],
+                download_dir=str(dl_mac),
+                _config_path=str(Path(tmp) / "m.json"),
+            )
+
+            win_be = MockInputBackend("Windows")
+            mac_be = MockInputBackend("macOS")
+            win_eng = MWBEngine(win_cfg, backend=win_be, enable_discovery=False)
+            mac_eng = MWBEngine(mac_cfg, backend=mac_be, enable_discovery=False)
+            win_eng.start()
+            mac_eng.start()
+            try:
+                win_eng.connect_to_ip("127.0.0.1", mac_cfg.tcp_port)
+                deadline = time.time() + 5.0
+                while time.time() < deadline:
+                    if any(p["name"] == "MAC-PASTE" and p["connected"] for p in win_eng.get_peers_snapshot()):
+                        break
+                    time.sleep(0.05)
+
+                # Simulate Ctrl+C of 10 MB file on Windows -> auto-streams & sets Mac clipboard
+                win_be.clipboard_files = [str(big_file)]
+                win_be.clipboard_seq += 1
+
+                deadline = time.time() + 15.0
+                while time.time() < deadline and not mac_be.clipboard_files:
+                    time.sleep(0.05)
+                self.assertEqual(len(mac_be.clipboard_files), 1)
+                mac_big = Path(mac_be.clipboard_files[0])
+                self.assertTrue(mac_big.is_file())
+                self.assertEqual(mac_big.stat().st_size, 10 * 1024 * 1024)
+                self.assertEqual(mac_big.read_bytes(), big_file.read_bytes())
+
+                # Verify anti-echo: Windows clipboard was NOT overwritten back
+                time.sleep(0.5)
+                self.assertEqual(win_be.clipboard_files, [str(big_file)])
+
+                # Simulate Ctrl+C of nested folder on Windows -> pasted folder on Mac clipboard
+                win_be.clipboard_files = [str(proj_dir)]
+                win_be.clipboard_seq += 1
+
+                deadline = time.time() + 10.0
+                while time.time() < deadline:
+                    if mac_be.clipboard_files and Path(mac_be.clipboard_files[0]).name == "MyProject":
+                        break
+                    time.sleep(0.05)
+                mac_proj = Path(mac_be.clipboard_files[0])
+                self.assertTrue(mac_proj.is_dir())
+                self.assertEqual((mac_proj / "readme.txt").read_text(encoding="utf-8"), "Project info")
+                self.assertEqual((mac_proj / "assets" / "layer.dat").read_bytes(), (proj_dir / "assets" / "layer.dat").read_bytes())
+                self.assertTrue((mac_proj / "empty_sub").is_dir())
+            finally:
+                win_eng.stop()
+                mac_eng.stop()
+
+    def test_safe_rel_path_and_config_migration(self) -> None:
+        self.assertIsNone(_safe_rel_path("../etc/passwd"))
+        self.assertIsNone(_safe_rel_path("/abs/path"))
+        self.assertIsNone(_safe_rel_path("C:/Windows/System32"))
+        self.assertEqual(_safe_rel_path("Folder/sub/file.psd"), Path("Folder", "sub", "file.psd"))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg_path = Path(tmp) / "config.json"
+            cfg_path.write_text(
+                '{"machine_name":"PC","tcp_port":15101,"udp_port":15102,"manual_peers":{"Mac":{"ip":"1.2.3.4","tcp_port":15101,"udp_port":15102}}}',
+                encoding="utf-8",
+            )
+            cfg = AppConfig.load(cfg_path)
+            self.assertEqual(cfg.tcp_port, 25101)
+            self.assertEqual(cfg.udp_port, 25102)
+            self.assertEqual(cfg.manual_peers["Mac"]["tcp_port"], 25101)
+
+    def test_win_dropfiles_payload(self) -> None:
+        import ctypes, struct, sys
+
+        if not sys.platform.startswith("win"):
+            return
+        from mwb.input_win import build_dropfiles_payload
+
+        raw = build_dropfiles_payload([r"C:\test\a.mp4", r"C:\test\b.psd"])
+        pfiles, px, py, fnc, fwide = struct.unpack_from("<Iiiii", raw, 0)
+        self.assertEqual(pfiles, 20)
+        self.assertEqual((px, py, fnc, fwide), (0, 0, 0, 1))
+        decoded = raw[pfiles:].decode("utf-16-le")
+        self.assertEqual(decoded, "C:\\test\\a.mp4\0C:\\test\\b.psd\0\0")
 
 
 if __name__ == "__main__":

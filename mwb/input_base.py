@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Optional, Tuple
+from typing import Callable, List, Optional, Tuple
 
 
 @dataclass(frozen=True)
@@ -83,6 +83,12 @@ class BaseInputBackend:
 
     def set_clipboard_text(self, text: str) -> bool:
         raise NotImplementedError
+
+    def get_clipboard_files(self) -> List[str]:
+        return []
+
+    def set_clipboard_files(self, paths: List[str]) -> bool:
+        return False
 
     def get_clipboard_sequence(self) -> int:
         raise NotImplementedError

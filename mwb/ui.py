@@ -35,8 +35,8 @@ class MWBWindow:
 
         self.root = tk.Tk()
         self.root.title("Mouse Without Borders — Cross-Platform (Windows ↔ Mac)")
-        self.root.geometry("920x720")
-        self.root.minsize(820, 640)
+        self.root.geometry("940x790")
+        self.root.minsize(840, 690)
         self.root.configure(bg=BG_ROOT)
         self._apply_window_icon()
 
@@ -51,6 +51,7 @@ class MWBWindow:
         self.var_speed_label = tk.StringVar(value=f"{self.config.mouse_speed:.1f}x")
         self.var_swap_ctrl_cmd = tk.BooleanVar(value=self.config.swap_ctrl_cmd)
         self.var_share_clipboard = tk.BooleanVar(value=self.config.share_clipboard)
+        self.var_share_files = tk.BooleanVar(value=self.config.share_files)
         self.var_block_corners = tk.BooleanVar(value=self.config.block_corners)
         self.var_wrap_edges = tk.BooleanVar(value=self.config.wrap_edges)
         self.var_status = tk.StringVar(value="Starting...")
@@ -63,6 +64,9 @@ class MWBWindow:
         self.engine.on_log = lambda msg: self._post_ui(lambda m=msg: self._append_log(m))
         self.engine.on_file_received = lambda s, p: self._post_ui(
             lambda sender=s, path=p: self._on_file_received_ui(sender, path)
+        )
+        self.engine.on_transfer_update = lambda items: self._post_ui(
+            lambda it=items: self._render_transfers(it)
         )
 
         self.root.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -99,6 +103,15 @@ class MWBWindow:
             troughcolor="#3B3B3B",
             sliderlength=18,
         )
+        style.configure(
+            "MWB.Horizontal.TProgressbar",
+            troughcolor="#1B1B1B",
+            background=ACCENT_BLUE,
+            bordercolor="#1B1B1B",
+            lightcolor=ACCENT_BLUE,
+            darkcolor=ACCENT_BLUE,
+            thickness=10,
+        )
 
     def _make_card(self, parent: tk.Widget, title: str) -> tk.Frame:
         outer = tk.Frame(
@@ -129,9 +142,28 @@ class MWBWindow:
         danger: bool = False,
         padx: int = 12,
         pady: int = 5,
-    ) -> tk.Button:
+    ) -> tk.Widget:
         bg = ACCENT_BLUE if accent else ("#5C2626" if danger else "#343434")
         active_bg = "#1488E0" if accent else ("#7A3232" if danger else "#444444")
+        if sys.platform == "darwin":
+            # macOS Cocoa Tk ignores tk.Button bg colors (producing white-on-white text);
+            # a styled clickable Label renders crisp dark Fluent buttons on macOS.
+            lbl = tk.Label(
+                parent,
+                text=text,
+                bg=bg,
+                fg=TEXT_PRIMARY,
+                padx=padx,
+                pady=pady,
+                cursor="pointinghand",
+                font=(self.font_family, 9, "bold" if accent else "normal"),
+            )
+            lbl._mwb_bg = bg  # type: ignore[attr-defined]
+            lbl._mwb_hover = active_bg  # type: ignore[attr-defined]
+            lbl.bind("<Button-1>", lambda _e, cmd=command: cmd())
+            lbl.bind("<Enter>", lambda _e, w=lbl: w.configure(bg=w._mwb_hover))  # type: ignore[attr-defined]
+            lbl.bind("<Leave>", lambda _e, w=lbl: w.configure(bg=w._mwb_bg))  # type: ignore[attr-defined]
+            return lbl
         return tk.Button(
             parent,
             text=text,
@@ -325,8 +357,9 @@ class MWBWindow:
         toggles_row = tk.Frame(card_cfg, bg=BG_CARD)
         toggles_row.pack(fill="x")
         for text, var in [
-            ("Swap Ctrl ↔ Cmd for Mac", self.var_swap_ctrl_cmd),
-            ("Share Clipboard", self.var_share_clipboard),
+            ("Swap Ctrl ↔ Cmd", self.var_swap_ctrl_cmd),
+            ("Share Text Clipboard", self.var_share_clipboard),
+            ("Copy-Paste Files (Any Size)", self.var_share_files),
             ("Block Screen Corners", self.var_block_corners),
             ("Wrap Mouse Edges", self.var_wrap_edges),
         ]:
@@ -342,20 +375,23 @@ class MWBWindow:
                 activeforeground=TEXT_PRIMARY,
                 font=(self.font_family, 9),
             )
-            cb.pack(side="left", padx=(0, 16))
+            cb.pack(side="left", padx=(0, 12))
 
         # ---- Card 4: File Transfer & Activity Log ----
-        card_log = self._make_card(container, "4. File Sharing & Activity Log")
+        card_log = self._make_card(container, "4. File Copy-Paste, Transfers & Activity Log")
         file_row = tk.Frame(card_log, bg=BG_CARD)
         file_row.pack(fill="x", pady=(0, 6))
         tk.Label(
             file_row,
-            text=f"Downloads: {self.config.download_dir}",
+            text=f"Ctrl+C / Cmd+C any file or folder to copy across PCs   •   Downloads: {self.config.download_dir}",
             bg=BG_CARD,
             fg=TEXT_MUTED,
             font=(self.font_family, 9),
         ).pack(side="left", fill="x", expand=True, anchor="w")
         self._make_btn(file_row, "Open Downloads Folder", self._open_downloads).pack(side="right")
+
+        self.transfer_frame = tk.Frame(card_log, bg=BG_CARD)
+        self.transfer_frame.pack(fill="x", pady=(0, 6))
 
         self.txt_log = tk.Text(
             card_log,
@@ -450,14 +486,86 @@ class MWBWindow:
     def _save_toggles(self) -> None:
         self.config.swap_ctrl_cmd = bool(self.var_swap_ctrl_cmd.get())
         self.config.share_clipboard = bool(self.var_share_clipboard.get())
+        self.config.share_files = bool(self.var_share_files.get())
         self.config.block_corners = bool(self.var_block_corners.get())
         self.config.wrap_edges = bool(self.var_wrap_edges.get())
         self.config.save()
 
     def _send_file_dialog(self, peer_name: str) -> None:
-        path = filedialog.askopenfilename(title=f"Send file to {peer_name}")
-        if path:
-            self.engine.send_file_to_peer(peer_name, path)
+        paths = filedialog.askopenfilenames(title=f"Send file(s) to {peer_name}")
+        if paths:
+            self.engine.send_paths_to_peer(peer_name, list(paths), is_clipboard=False)
+
+    def _send_folder_dialog(self, peer_name: str) -> None:
+        folder = filedialog.askdirectory(title=f"Send folder to {peer_name}")
+        if folder:
+            self.engine.send_paths_to_peer(peer_name, [folder], is_clipboard=False)
+
+    @staticmethod
+    def _fmt_bytes(num: int) -> str:
+        if num >= 1024**3:
+            return f"{num / (1024**3):.2f} GB"
+        if num >= 1024**2:
+            return f"{num / (1024**2):.1f} MB"
+        if num >= 1024:
+            return f"{num / 1024:.0f} KB"
+        return f"{num} B"
+
+    def _render_transfers(self, items: list[dict]) -> None:
+        for child in self.transfer_frame.winfo_children():
+            child.destroy()
+        for item in items:
+            row = tk.Frame(self.transfer_frame, bg=BG_CARD_ALT, padx=8, pady=5)
+            row.pack(fill="x", pady=(0, 4))
+            direction = "↑" if item["direction"] == "send" else "↓"
+            kind = "Clipboard" if item.get("is_clipboard") else "File"
+            status = item["status"]
+            if status == "ready_paste":
+                status_text = "READY TO PASTE (Ctrl+V / Cmd+V)"
+                status_color = ACCENT_GREEN
+            elif status == "done":
+                status_text = "Done"
+                status_color = ACCENT_GREEN
+            elif status in ("cancelled", "cancelling", "error"):
+                status_text = status.capitalize()
+                status_color = ACCENT_RED
+            else:
+                status_text = f"{item['pct']:.1f}% • {self._fmt_bytes(item['done'])} / {self._fmt_bytes(item['total'])} • {item['speed_mbps']} MB/s"
+                status_color = ACCENT_BLUE_LIGHT
+
+            top = tk.Frame(row, bg=BG_CARD_ALT)
+            top.pack(fill="x")
+            tk.Label(
+                top,
+                text=f"{direction} [{kind}] {item['name']} ({item['peer']})",
+                bg=BG_CARD_ALT,
+                fg=TEXT_PRIMARY,
+                font=(self.font_family, 9, "bold"),
+            ).pack(side="left")
+            tk.Label(
+                top,
+                text=status_text,
+                bg=BG_CARD_ALT,
+                fg=status_color,
+                font=(self.font_family, 8, "bold"),
+            ).pack(side="right", padx=(8, 0))
+
+            if status in ("sending", "receiving"):
+                bar = ttk.Progressbar(
+                    row,
+                    style="MWB.Horizontal.TProgressbar",
+                    maximum=100.0,
+                    value=float(item["pct"]),
+                )
+                bar.pack(fill="x", pady=(4, 0))
+                self._make_btn(
+                    top,
+                    "Cancel",
+                    lambda tid=item["id"]: self.engine.cancel_transfer(tid),
+                    danger=True,
+                    padx=6,
+                    pady=1,
+                ).pack(side="right", padx=(6, 0))
 
     def _open_downloads(self) -> None:
         dl = Path(self.config.download_dir)
@@ -493,10 +601,15 @@ class MWBWindow:
 
     def _refresh_state(self) -> None:
         running = self.engine.is_running
+        new_bg = "#5C2626" if running else ACCENT_BLUE
+        new_hover = "#7A3232" if running else "#1488E0"
         self.btn_toggle_service.configure(
             text="Stop Service" if running else "Start Service",
-            bg="#5C2626" if running else ACCENT_BLUE,
+            bg=new_bg,
         )
+        if hasattr(self.btn_toggle_service, "_mwb_bg"):
+            self.btn_toggle_service._mwb_bg = new_bg  # type: ignore[attr-defined]
+            self.btn_toggle_service._mwb_hover = new_hover  # type: ignore[attr-defined]
 
         target = self.engine.active_remote_target
         controller = self.engine.controlled_by_peer
@@ -601,6 +714,13 @@ class MWBWindow:
                     lambda n=p["name"]: self._send_file_dialog(n),
                     accent=True,
                     padx=8,
+                    pady=2,
+                ).pack(side="left", padx=(0, 4))
+                self._make_btn(
+                    btn_bar,
+                    "Folder",
+                    lambda n=p["name"]: self._send_folder_dialog(n),
+                    padx=7,
                     pady=2,
                 ).pack(side="left", padx=(0, 4))
             if not is_self and not connected:

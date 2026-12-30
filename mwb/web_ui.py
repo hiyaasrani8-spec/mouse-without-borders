@@ -119,7 +119,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
     <div class="row" style="margin-bottom:0;">
       <label class="chk"><input id="chkSwap" type="checkbox" onchange="saveToggles()" /> Swap Ctrl ↔ Cmd</label>
-      <label class="chk"><input id="chkClip" type="checkbox" onchange="saveToggles()" /> Share Clipboard</label>
+      <label class="chk"><input id="chkClip" type="checkbox" onchange="saveToggles()" /> Share Text Clipboard</label>
+      <label class="chk"><input id="chkFiles" type="checkbox" onchange="saveToggles()" /> Copy-Paste Files (Any Size)</label>
       <label class="chk"><input id="chkCorner" type="checkbox" onchange="saveToggles()" /> Block Screen Corners</label>
       <label class="chk"><input id="chkWrap" type="checkbox" onchange="saveToggles()" /> Wrap Edges</label>
     </div>
@@ -131,6 +132,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <span id="dlDir" style="color:var(--muted);font-size:12px;flex:1;"></span>
       <input id="fileInput" type="file" style="display:none;" onchange="uploadSelectedFile()" />
     </div>
+    <div id="transfersBox" style="margin-bottom:8px;"></div>
     <div id="logBox" class="log"></div>
   </div>
 </div>
@@ -175,9 +177,13 @@ function saveToggles() {
   post("/api/settings", {
     swap_ctrl_cmd: document.getElementById("chkSwap").checked,
     share_clipboard: document.getElementById("chkClip").checked,
+    share_files: document.getElementById("chkFiles").checked,
     block_corners: document.getElementById("chkCorner").checked,
     wrap_edges: document.getElementById("chkWrap").checked,
   });
+}
+function cancelTransfer(id) {
+  post("/api/cancel_transfer", { id }).then(refresh);
 }
 function pickFile(peerName) {
   targetPeerForFile = peerName;
@@ -216,8 +222,24 @@ async function refresh() {
     document.getElementById("speedVal").textContent = parseFloat(s.config.mouse_speed).toFixed(1) + "x";
     document.getElementById("chkSwap").checked = s.config.swap_ctrl_cmd;
     document.getElementById("chkClip").checked = s.config.share_clipboard;
+    document.getElementById("chkFiles").checked = s.config.share_files;
     document.getElementById("chkCorner").checked = s.config.block_corners;
     document.getElementById("chkWrap").checked = s.config.wrap_edges;
+
+    const tb = document.getElementById("transfersBox");
+    tb.innerHTML = "";
+    (s.transfers || []).forEach(t => {
+      const row = document.createElement("div");
+      row.style = "background:#2e2e2e;border-radius:6px;padding:7px 10px;margin-bottom:5px;font-size:12px;";
+      const dir = t.direction === "send" ? "↑" : "↓";
+      const active = t.status === "sending" || t.status === "receiving";
+      const label = t.status === "ready_paste" ? "READY TO PASTE (Ctrl+V / Cmd+V)" : (active ? `${t.pct}% • ${t.speed_mbps} MB/s` : t.status);
+      row.innerHTML = `<div style="display:flex;justify-content:space-between;align-items:center;">
+        <strong>${dir} ${t.name} (${t.peer})</strong>
+        <span>${label} ${active ? `<button class="danger" style="padding:2px 6px;font-size:11px;margin-left:6px;" onclick="cancelTransfer('${t.id}')">Cancel</button>` : ""}</span>
+      </div>`;
+      tb.appendChild(row);
+    });
 
     const box = document.getElementById("peers");
     box.innerHTML = "";
@@ -326,6 +348,7 @@ class MWBWebUI:
                             "active_target": eng.active_remote_target,
                             "controlled_by": eng.controlled_by_peer,
                             "peers": eng.get_peers_snapshot(),
+                            "transfers": eng.get_transfers_snapshot(),
                             "logs": logs,
                             "config": {
                                 "machine_name": ui_ref.config.machine_name,
@@ -333,6 +356,7 @@ class MWBWebUI:
                                 "mouse_speed": ui_ref.config.mouse_speed,
                                 "swap_ctrl_cmd": ui_ref.config.swap_ctrl_cmd,
                                 "share_clipboard": ui_ref.config.share_clipboard,
+                                "share_files": ui_ref.config.share_files,
                                 "block_corners": ui_ref.config.block_corners,
                                 "wrap_edges": ui_ref.config.wrap_edges,
                                 "download_dir": ui_ref.config.download_dir,
@@ -396,12 +420,17 @@ class MWBWebUI:
                         "mouse_speed",
                         "swap_ctrl_cmd",
                         "share_clipboard",
+                        "share_files",
                         "block_corners",
                         "wrap_edges",
                     ):
                         if k in body:
                             setattr(ui_ref.config, k, body[k])
                     ui_ref.config.save()
+                    self._send_json({"ok": True})
+                elif parsed.path == "/api/cancel_transfer":
+                    body = self._read_json()
+                    eng.cancel_transfer(str(body.get("id", "")))
                     self._send_json({"ok": True})
                 elif parsed.path == "/api/send_file":
                     from urllib.parse import parse_qs
