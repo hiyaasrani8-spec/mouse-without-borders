@@ -54,6 +54,11 @@ class MWBWindow:
         self.var_share_files = tk.BooleanVar(value=self.config.share_files)
         self.var_block_corners = tk.BooleanVar(value=self.config.block_corners)
         self.var_wrap_edges = tk.BooleanVar(value=self.config.wrap_edges)
+        self.var_audio_recv = tk.BooleanVar(value=self.config.audio_receive_enabled)
+        self.var_audio_stream = tk.BooleanVar(value=self.config.audio_stream_enabled)
+        self.var_audio_vol = tk.DoubleVar(value=self.config.audio_volume * 100.0)
+        self.var_audio_vol_lbl = tk.StringVar(value=f"{int(round(self.config.audio_volume * 100))}%")
+        self.var_audio_status = tk.StringVar(value="Audio: Idle")
         self.var_status = tk.StringVar(value="Starting...")
         self.var_active_banner = tk.StringVar(value="Local Control Active")
 
@@ -377,6 +382,67 @@ class MWBWindow:
             )
             cb.pack(side="left", padx=(0, 12))
 
+        audio_row = tk.Frame(card_cfg, bg=BG_CARD)
+        audio_row.pack(fill="x", pady=(8, 0))
+        tk.Checkbutton(
+            audio_row,
+            text="Hear Mac Audio (Headphones)",
+            variable=self.var_audio_recv,
+            command=self._save_audio,
+            bg=BG_CARD,
+            fg=TEXT_PRIMARY,
+            selectcolor="#1A1A1A",
+            activebackground=BG_CARD,
+            activeforeground=TEXT_PRIMARY,
+            font=(self.font_family, 9),
+        ).pack(side="left", padx=(0, 10))
+        tk.Checkbutton(
+            audio_row,
+            text="Stream Mac Audio → PC",
+            variable=self.var_audio_stream,
+            command=self._save_audio,
+            bg=BG_CARD,
+            fg=TEXT_PRIMARY,
+            selectcolor="#1A1A1A",
+            activebackground=BG_CARD,
+            activeforeground=TEXT_PRIMARY,
+            font=(self.font_family, 9),
+        ).pack(side="left", padx=(0, 10))
+        tk.Label(
+            audio_row, text="Vol:", bg=BG_CARD, fg=TEXT_MUTED, font=(self.font_family, 9)
+        ).pack(side="left")
+        tk.Scale(
+            audio_row,
+            from_=0,
+            to=200,
+            resolution=5,
+            orient="horizontal",
+            variable=self.var_audio_vol,
+            command=self._on_audio_vol_change,
+            bg=BG_CARD,
+            fg=TEXT_PRIMARY,
+            troughcolor="#3B3B3B",
+            highlightthickness=0,
+            showvalue=False,
+            length=120,
+        ).pack(side="left", padx=6)
+        tk.Label(
+            audio_row,
+            textvariable=self.var_audio_vol_lbl,
+            bg=BG_CARD,
+            fg=ACCENT_BLUE_LIGHT,
+            font=(self.font_family, 9, "bold"),
+            width=4,
+        ).pack(side="left")
+        self.lbl_audio_status = tk.Label(
+            audio_row,
+            textvariable=self.var_audio_status,
+            bg=BG_CARD,
+            fg=TEXT_MUTED,
+            font=(self.font_family, 8, "bold"),
+        )
+        self.lbl_audio_status.pack(side="right")
+
         # ---- Card 4: File Transfer & Activity Log ----
         card_log = self._make_card(container, "4. File Copy-Paste, Transfers & Activity Log")
         file_row = tk.Frame(card_log, bg=BG_CARD)
@@ -491,6 +557,17 @@ class MWBWindow:
         self.config.wrap_edges = bool(self.var_wrap_edges.get())
         self.config.save()
 
+    def _save_audio(self) -> None:
+        self.engine.apply_audio_settings(
+            receive_enabled=bool(self.var_audio_recv.get()),
+            stream_enabled=bool(self.var_audio_stream.get()),
+        )
+
+    def _on_audio_vol_change(self, _val: str) -> None:
+        pct = int(round(float(self.var_audio_vol.get())))
+        self.var_audio_vol_lbl.set(f"{pct}%")
+        self.engine.apply_audio_settings(volume=pct / 100.0)
+
     def _send_file_dialog(self, peer_name: str) -> None:
         paths = filedialog.askopenfilenames(title=f"Send file(s) to {peer_name}")
         if paths:
@@ -597,7 +674,23 @@ class MWBWindow:
         elif self._perm_visible:
             self.perm_banner.pack_forget()
             self._perm_visible = False
-        self.root.after(2000, self._poll_permissions)
+
+        # Refresh live audio bridge badge
+        st = self.engine.audio.get_status()
+        if st["receiving"]:
+            self.var_audio_status.set(f"Audio: Receiving ({st['rx_kbps']} kbps)")
+            self.lbl_audio_status.configure(fg=ACCENT_GREEN)
+        elif st["streaming"]:
+            self.var_audio_status.set(f"Audio: Streaming → PC ({st['tx_kbps']} kbps)")
+            self.lbl_audio_status.configure(fg=ACCENT_BLUE_LIGHT)
+        elif st["error"]:
+            self.var_audio_status.set("Audio: Setup needed (see log)")
+            self.lbl_audio_status.configure(fg=ACCENT_WARN)
+        else:
+            self.var_audio_status.set("Audio: Idle")
+            self.lbl_audio_status.configure(fg=TEXT_MUTED)
+
+        self.root.after(1500, self._poll_permissions)
 
     def _refresh_state(self) -> None:
         running = self.engine.is_running

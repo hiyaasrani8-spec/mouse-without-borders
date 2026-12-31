@@ -16,6 +16,14 @@ from typing import Callable, Optional, Tuple
 DISCOVERY_PORT = 25100
 DEFAULT_TCP_PORT = 25101
 DEFAULT_UDP_PORT = 25102
+DEFAULT_AUDIO_PORT = 25103
+
+AUDIO_MAGIC = b"MA"
+AUDIO_SAMPLE_RATE = 48000
+AUDIO_CHANNELS = 2
+AUDIO_FRAME_BYTES = 960  # 240 stereo int16 frames = 5ms @ 48kHz (single MTU packet)
+AUDIO_HEADER_FMT = "!2sIB"
+AUDIO_HEADER_SIZE = struct.calcsize(AUDIO_HEADER_FMT)
 
 # Binary UDP mouse packet:
 # magic(2B='MW') + msg_type(1B) + seq(4B uint32) + dx(2B int16) + dy(2B int16) + wheel_x(2B int16) + wheel_y(2B int16) + flags(1B)
@@ -122,6 +130,29 @@ def decode_udp_move(
     if magic != UDP_MAGIC:
         return None
     return msg_type, seq, dx, dy, wheel_x, wheel_y, flags
+
+
+def encode_udp_audio(
+    enc_key: bytes, mac_key: bytes, seq: int, pcm_bytes: bytes, flags: int = 0
+) -> bytes:
+    """Pack and seal a low-latency UDP stereo PCM audio frame."""
+    header = struct.pack(AUDIO_HEADER_FMT, AUDIO_MAGIC, seq & 0xFFFFFFFF, flags & 0xFF)
+    return seal_packet(enc_key, mac_key, header + pcm_bytes)
+
+
+def decode_udp_audio(
+    enc_key: bytes, mac_key: bytes, packet: bytes
+) -> Optional[Tuple[int, bytes, int]]:
+    """Decrypt and unpack UDP audio packet -> (seq, pcm_bytes, flags)."""
+    if len(packet) < UDP_NONCE_SIZE + AUDIO_HEADER_SIZE + UDP_TAG_SIZE:
+        return None
+    plain = open_packet(enc_key, mac_key, packet)
+    if plain is None or len(plain) <= AUDIO_HEADER_SIZE:
+        return None
+    magic, seq, flags = struct.unpack(AUDIO_HEADER_FMT, plain[:AUDIO_HEADER_SIZE])
+    if magic != AUDIO_MAGIC:
+        return None
+    return seq, plain[AUDIO_HEADER_SIZE:], flags
 
 
 def send_tcp_frame(sock: socket.socket, enc_key: bytes, mac_key: bytes, message: dict, binary: bytes = b"") -> None:

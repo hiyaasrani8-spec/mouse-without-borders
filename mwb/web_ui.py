@@ -124,6 +124,14 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <label class="chk"><input id="chkCorner" type="checkbox" onchange="saveToggles()" /> Block Screen Corners</label>
       <label class="chk"><input id="chkWrap" type="checkbox" onchange="saveToggles()" /> Wrap Edges</label>
     </div>
+    <div class="row" style="margin-top:8px;margin-bottom:0;">
+      <label class="chk"><input id="chkAudioRecv" type="checkbox" onchange="saveAudio()" /> Hear Mac Audio (Headphones)</label>
+      <label class="chk"><input id="chkAudioStream" type="checkbox" onchange="saveAudio()" /> Stream Mac Audio → PC</label>
+      <span style="font-size:13px;">Vol:</span>
+      <input id="audioVol" type="range" min="0" max="200" step="5" oninput="updateAudioVol(this.value)" style="width:120px;" />
+      <strong id="audioVolVal" style="color:var(--cyan);font-size:12px;">100%</strong>
+      <span id="audioStatus" style="margin-left:auto;font-size:12px;color:var(--muted);">Audio: Idle</span>
+    </div>
   </div>
 
   <div class="card">
@@ -185,6 +193,16 @@ function saveToggles() {
 function cancelTransfer(id) {
   post("/api/cancel_transfer", { id }).then(refresh);
 }
+function saveAudio() {
+  post("/api/audio", {
+    receive_enabled: document.getElementById("chkAudioRecv").checked,
+    stream_enabled: document.getElementById("chkAudioStream").checked,
+  });
+}
+function updateAudioVol(v) {
+  document.getElementById("audioVolVal").textContent = v + "%";
+  post("/api/audio", { volume: parseFloat(v) / 100.0 });
+}
 function pickFile(peerName) {
   targetPeerForFile = peerName;
   document.getElementById("fileInput").click();
@@ -225,6 +243,16 @@ async function refresh() {
     document.getElementById("chkFiles").checked = s.config.share_files;
     document.getElementById("chkCorner").checked = s.config.block_corners;
     document.getElementById("chkWrap").checked = s.config.wrap_edges;
+    if (s.audio) {
+      document.getElementById("chkAudioRecv").checked = s.audio.receive_enabled;
+      document.getElementById("chkAudioStream").checked = s.audio.stream_enabled;
+      document.getElementById("audioVol").value = Math.round(s.audio.volume * 100);
+      document.getElementById("audioVolVal").textContent = Math.round(s.audio.volume * 100) + "%";
+      document.getElementById("audioStatus").textContent =
+        s.audio.receiving ? `Audio: Receiving (${s.audio.rx_kbps} kbps)` :
+        (s.audio.streaming ? `Audio: Streaming (${s.audio.tx_kbps} kbps)` :
+        (s.audio.error ? "Audio: Setup needed (see log)" : "Audio: Idle"));
+    }
 
     const tb = document.getElementById("transfersBox");
     tb.innerHTML = "";
@@ -349,6 +377,7 @@ class MWBWebUI:
                             "controlled_by": eng.controlled_by_peer,
                             "peers": eng.get_peers_snapshot(),
                             "transfers": eng.get_transfers_snapshot(),
+                            "audio": eng.audio.get_status(),
                             "logs": logs,
                             "config": {
                                 "machine_name": ui_ref.config.machine_name,
@@ -431,6 +460,14 @@ class MWBWebUI:
                 elif parsed.path == "/api/cancel_transfer":
                     body = self._read_json()
                     eng.cancel_transfer(str(body.get("id", "")))
+                    self._send_json({"ok": True})
+                elif parsed.path == "/api/audio":
+                    body = self._read_json()
+                    eng.apply_audio_settings(
+                        receive_enabled=body.get("receive_enabled"),
+                        stream_enabled=body.get("stream_enabled"),
+                        volume=body.get("volume"),
+                    )
                     self._send_json({"ok": True})
                 elif parsed.path == "/api/send_file":
                     from urllib.parse import parse_qs

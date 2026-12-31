@@ -10,12 +10,15 @@ import unittest
 from pathlib import Path
 from typing import List, Optional, Tuple
 
+from mwb.audio import AudioBridge, apply_pcm_volume
 from mwb.config import AppConfig
 from mwb.engine import MWBEngine, _safe_rel_path
 from mwb.input_base import BaseInputBackend, InputCallbacks, ScreenBounds
 from mwb.protocol import (
+    decode_udp_audio,
     decode_udp_move,
     derive_keys,
+    encode_udp_audio,
     encode_udp_move,
     open_packet,
     recv_tcp_frame,
@@ -119,6 +122,49 @@ class TestProtocolAndCrypto(unittest.TestCase):
         decoded = decode_udp_move(enc, mac, pkt)
         self.assertEqual(decoded, (1, 42, -18, 27, 0, 120, 0))
 
+    def test_udp_audio_packet_and_volume(self) -> None:
+        import struct
+
+        enc, mac = derive_keys("MWB-AUDIO")
+        pcm = struct.pack("<hhhh", 1000, -1000, 20000, -20000)
+        pkt = encode_udp_audio(enc, mac, seq=7, pcm_bytes=pcm)
+        decoded = decode_udp_audio(enc, mac, pkt)
+        self.assertIsNotNone(decoded)
+        seq, out_pcm, flags = decoded  # type: ignore[misc]
+        self.assertEqual((seq, out_pcm, flags), (7, pcm, 0))
+
+        # Tamper check
+        bad = bytearray(pkt)
+        bad[12] ^= 0x55
+        self.assertIsNone(decode_udp_audio(enc, mac, bytes(bad)))
+
+        # Volume scaling & clamping
+        self.assertEqual(apply_pcm_volume(pcm, 0.0), b"\x00" * len(pcm))
+        self.assertEqual(apply_pcm_volume(pcm, 1.0), pcm)
+        half = struct.unpack("<hhhh", apply_pcm_volume(pcm, 0.5))
+        self.assertEqual(half, (500, -500, 10000, -10000))
+        clamped = struct.unpack("<hhhh", apply_pcm_volume(pcm, 2.0))
+        self.assertEqual(clamped, (2000, -2000, 32767, -32768))
+
+    def test_audio_bridge_udp_loopback(self) -> None:
+        enc, mac = derive_keys("MWB-BRIDGE")
+        rx_port = _free_port(socket.SOCK_DGRAM)
+        tx_port = _free_port(socket.SOCK_DGRAM)
+        rx = AudioBridge(rx_port, enc, mac, receive_enabled=True, stream_enabled=False)
+        tx = AudioBridge(tx_port, enc, mac, receive_enabled=False, stream_enabled=False)
+        rx.start()
+        tx.start()
+        try:
+            tx.set_target(("127.0.0.1", rx_port))
+            tx._send_pcm(b"\x01\x00\xff\xff" * 240)
+            deadline = time.time() + 2.0
+            while time.time() < deadline and not rx.get_status()["receiving"]:
+                time.sleep(0.02)
+            self.assertTrue(rx.get_status()["receiving"])
+        finally:
+            tx.stop()
+            rx.stop()
+
     def test_tcp_frame_roundtrip(self) -> None:
         enc, mac = derive_keys("MWB-TCP")
         a, b = socket.socketpair()
@@ -145,6 +191,7 @@ class TestEngineIntegration(unittest.TestCase):
                 security_key="TEST-PAIR-9999",
                 tcp_port=_free_port(socket.SOCK_STREAM),
                 udp_port=_free_port(socket.SOCK_DGRAM),
+                audio_port=_free_port(socket.SOCK_DGRAM),
                 machine_order=["WIN-LEFT", "MAC-RIGHT"],
                 mouse_speed=2.0,
                 download_dir=str(dl_win),
@@ -155,6 +202,7 @@ class TestEngineIntegration(unittest.TestCase):
                 security_key="TEST-PAIR-9999",
                 tcp_port=_free_port(socket.SOCK_STREAM),
                 udp_port=_free_port(socket.SOCK_DGRAM),
+                audio_port=_free_port(socket.SOCK_DGRAM),
                 machine_order=["WIN-LEFT", "MAC-RIGHT"],
                 mouse_speed=1.0,
                 download_dir=str(dl_mac),
@@ -275,6 +323,7 @@ class TestEngineIntegration(unittest.TestCase):
                 security_key="COPY-TEST-8888",
                 tcp_port=_free_port(socket.SOCK_STREAM),
                 udp_port=_free_port(socket.SOCK_DGRAM),
+                audio_port=_free_port(socket.SOCK_DGRAM),
                 machine_order=["WIN-COPY", "MAC-PASTE"],
                 download_dir=str(dl_win),
                 _config_path=str(Path(tmp) / "w.json"),
@@ -284,6 +333,7 @@ class TestEngineIntegration(unittest.TestCase):
                 security_key="COPY-TEST-8888",
                 tcp_port=_free_port(socket.SOCK_STREAM),
                 udp_port=_free_port(socket.SOCK_DGRAM),
+                audio_port=_free_port(socket.SOCK_DGRAM),
                 machine_order=["WIN-COPY", "MAC-PASTE"],
                 download_dir=str(dl_mac),
                 _config_path=str(Path(tmp) / "m.json"),

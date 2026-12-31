@@ -11,7 +11,7 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Dict, List, Optional
 
-from .protocol import DEFAULT_TCP_PORT, DEFAULT_UDP_PORT
+from .protocol import DEFAULT_AUDIO_PORT, DEFAULT_TCP_PORT, DEFAULT_UDP_PORT
 
 
 def generate_security_key() -> str:
@@ -35,6 +35,7 @@ class AppConfig:
     security_key: str = field(default_factory=generate_security_key)
     tcp_port: int = DEFAULT_TCP_PORT
     udp_port: int = DEFAULT_UDP_PORT
+    audio_port: int = DEFAULT_AUDIO_PORT
     machine_order: List[str] = field(default_factory=list)
     manual_peers: Dict[str, Dict[str, object]] = field(default_factory=dict)
     mouse_speed: float = 1.5
@@ -43,6 +44,10 @@ class AppConfig:
     swap_ctrl_cmd: bool = True
     share_clipboard: bool = True
     share_files: bool = True
+    audio_receive_enabled: bool = True
+    audio_stream_enabled: bool = False
+    audio_volume: float = 1.0
+    audio_device: str = ""
     auto_start_service: bool = True
     download_dir: str = field(default_factory=lambda: str(default_download_dir()))
     _config_path: Optional[str] = field(default=None, repr=False, compare=False)

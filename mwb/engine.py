@@ -13,9 +13,11 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Callable, Dict, List, Optional, Tuple
 
+from .audio import AudioBridge
 from .config import AppConfig
 from .input_base import BaseInputBackend, InputCallbacks
 from .protocol import (
+    DEFAULT_AUDIO_PORT,
     DEFAULT_TCP_PORT,
     DEFAULT_UDP_PORT,
     UDP_MSG_KEEPALIVE,
@@ -168,6 +170,7 @@ class PeerSession:
         self.ip = ip
         self.tcp_port = tcp_port
         self.udp_port = udp_port
+        self.audio_port = DEFAULT_AUDIO_PORT
         self.platform = platform
         self.sock = sock
         self.connected = True
@@ -307,6 +310,16 @@ class MWBEngine:
         self._udp_send_queue: "queue.SimpleQueue[Tuple[str, int, bytes]]" = queue.SimpleQueue()
         self._udp_seq = 0
         self._discovery: Optional[LanDiscovery] = None
+        self.audio = AudioBridge(
+            audio_port=self.config.audio_port,
+            enc_key=self._enc_key,
+            mac_key=self._mac_key,
+            receive_enabled=self.config.audio_receive_enabled,
+            stream_enabled=self.config.audio_stream_enabled,
+            volume=self.config.audio_volume,
+            preferred_device=self.config.audio_device,
+            on_log=self.log,
+        )
 
         # Clipboard tracking (text + files with anti-echo)
         self._last_clip_seq = -1
@@ -463,6 +476,7 @@ class MWBEngine:
             return
         self.config.security_key = new_key
         self._enc_key, self._mac_key = derive_keys(new_key)
+        self.audio.update_keys(self._enc_key, self._mac_key)
         self.config.save()
         if self._discovery:
             self._discovery.update_security_key(new_key)
@@ -551,6 +565,8 @@ class MWBEngine:
             on_emergency_release=self._on_emergency_release,
         )
         self.backend.start_capture(callbacks)
+        self.audio.update_keys(self._enc_key, self._mac_key)
+        self.audio.start()
 
         for info in list(self.config.manual_peers.values()):
             ip = str(info.get("ip", ""))
@@ -569,6 +585,7 @@ class MWBEngine:
         self._running = False
         self._stop_event.set()
         self._release_remote_control()
+        self.audio.stop()
         self.backend.stop_capture()
 
         # Wake and cancel any active outgoing/incoming transfers
@@ -884,6 +901,7 @@ class MWBEngine:
                 "platform": self.backend.platform_name,
                 "udp_port": self.config.udp_port,
                 "tcp_port": self.config.tcp_port,
+                "audio_port": self.config.audio_port,
                 "order": self.config.machine_order,
             }
             send_tcp_frame(sock, self._enc_key, self._mac_key, hello)
@@ -909,6 +927,7 @@ class MWBEngine:
                 platform=str(msg.get("platform", "unknown")),
                 sock=sock,
             )
+            peer.audio_port = int(msg.get("audio_port", DEFAULT_AUDIO_PORT))
 
             with self._peers_lock:
                 old = self._peers.get(peer_name)
@@ -929,6 +948,7 @@ class MWBEngine:
 
             self.log(f"Connected: {peer_name} ({peer.platform} @ {remote_ip})")
             self._send_udp_keepalive(peer)
+            self._sync_audio_target()
             self.on_state_change()
 
             writer = threading.Thread(
@@ -1006,7 +1026,35 @@ class MWBEngine:
                 self._controlled_by = None
 
         self.log(f"Disconnected: {peer.name}")
+        self._sync_audio_target()
         self.on_state_change()
+
+    def _sync_audio_target(self) -> None:
+        with self._peers_lock:
+            target = None
+            for p in self._peers.values():
+                if p.connected:
+                    target = (p.ip, p.audio_port)
+                    break
+        self.audio.set_target(target)
+
+    def apply_audio_settings(
+        self,
+        receive_enabled: Optional[bool] = None,
+        stream_enabled: Optional[bool] = None,
+        volume: Optional[float] = None,
+    ) -> None:
+        if receive_enabled is not None:
+            self.config.audio_receive_enabled = bool(receive_enabled)
+            self.audio.set_receive_enabled(self.config.audio_receive_enabled)
+        if stream_enabled is not None:
+            self.config.audio_stream_enabled = bool(stream_enabled)
+            self._sync_audio_target()
+            self.audio.set_stream_enabled(self.config.audio_stream_enabled)
+        if volume is not None:
+            self.config.audio_volume = round(max(0.0, min(2.0, float(volume))), 2)
+            self.audio.set_volume(self.config.audio_volume)
+        self.config.save()
 
     # ------------------------------------------------------------------
     # Neighbor Lookup & Edge Crossing
